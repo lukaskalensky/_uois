@@ -12,7 +12,7 @@ It is also a model of an information systems which could be used for some admini
     - FastAPI for API definition and run (see https://fastapi.tiangolo.com/)
     - Uvicorn as executor of FastAPI (see https://www.uvicorn.org/)
     - Strawberry for GraphQL endpoint (federated GraphQL) (see https://strawberry.rocks/)
-    - Appolo federation for GraphQL federation queries (see https://www.apollographql.com/docs/federation/)
+    - Apollo federation for GraphQL federation queries (see https://www.apollographql.com/docs/federation/)
 
 - Javascript (see https://developer.mozilla.org/en-US/docs/Web/JavaScript)
     - ReactJS as a library for building bricks of user interface (see https://react.dev/)
@@ -27,42 +27,136 @@ It is also a model of an information systems which could be used for some admini
     - and its compatible replacements (Yugabyte - https://www.yugabyte.com/, Cockroach - https://www.cockroachlabs.com/)
     - can be also used, with small refactoring (thanks to SQLalchemy), different SQL engine such MSSQL, MariaDB, etc.
 
-## Base concept
+## Architecture
 
-The project has several docker containers
-- `apollo` master of federation
-- `frontend` provides static files = REACT compiled items (including GQL interface)
-- `gql_*` apollo federation member
-- `prostgres` is database server
-- `pgadmin` is an interface for database server administration (see https://www.pgadmin.org/)
+The following diagram describes [docker-compose.entra.yml](./docker-compose.entra.yml).
+Other Compose files use different services and may still run a published
+legacy frontend image with its integrated OAuth server.
+
+```mermaid
+flowchart TD
+    Browser["Browser"]
+    Fake["entra<br/>fake Easy Entra ID"]
+    Bridge["uois_bridge<br/>Identity bridge"]
+    Catalog["spa_catalog"]
+    Apollo["apollo"]
+    UG["gql_ug"]
+    Office["gql_office"]
+    Granting["gql_granting"]
+    Projects["gql_projects"]
+    DB[("postgres_gql")]
+
+    Browser -->|"HTTP :33001"| Fake
+    Fake -->|"Authenticated request<br/>x-ms-client-principal"| Bridge
+    Bridge -->|"Catalog and SPA paths"| Catalog
+    Bridge -->|"POST /api/gql<br/>internal JWT cookie"| Apollo
+    Apollo --> UG
+    Apollo --> Office
+    Apollo --> Granting
+    Apollo --> Projects
+    Office -.->|"GQLUG_ENDPOINT_URL"| UG
+    Granting -.->|"GQLUG_ENDPOINT_URL"| UG
+    Projects -.->|"GQLUG_ENDPOINT_URL"| UG
+    UG -.->|"/oauth/publickey and /oauth/userinfo"| Bridge
+    UG --> DB
+    Office --> DB
+    Granting --> DB
+    Projects --> DB
+```
+
+The browser receives SPA files through the same chain in reverse. The SPA
+then sends GraphQL requests to `/api/gql`. The catalog image includes
+[`spa_catalog/config.json`](./spa_catalog/config.json) and
+[`spa_catalog/htmls`](./spa_catalog/htmls/); rebuild it after changing those
+files. The catalog has no database or identity provider of its own.
+
+The Compose file also defines `postgres_credentials`, `pgadmin`, and `valkey`;
+they are omitted from the request-flow diagram.
+
+### Two Entra variants
+
+The fake Entra stack exists in two variants that publish the same ports and
+can therefore replace each other (and `docker-compose.hk2026.yml`) without
+changing client configuration:
+
+| File | Networks | Published ports |
+| --- | --- | --- |
+| [`docker-compose.entra.yml`](./docker-compose.entra.yml) | default project network only | 33001–33006, 5432, 5433, 31122, 31123 |
+| [`docker-compose.entra.hardening.yml`](./docker-compose.entra.hardening.yml) | one internal network per service pair | 33001 (entra), 33002 (apollo) |
+
+The plain variant mirrors `docker-compose.hk2026.yml`: every service shares the
+default network and all ports are published, so the two stacks are
+interchangeable. Use it for development and debugging.
+
+The hardening variant gives each communicating pair its own `internal: true`
+network, so a container can only resolve the services it actually talks to.
+Only the two browser entry points are published; databases, pgAdmin, Valkey
+and the subgraphs stay inside the Compose network. Use it when you want to
+demonstrate or test least-privilege networking.
+
+```bash
+docker compose -f docker-compose.entra.yml up -d
+docker compose -f docker-compose.entra.hardening.yml up -d
+```
+
+Docker bridge networks are bidirectional, so a pair that must talk to each
+other can also initiate a connection in the opposite direction. The hardening
+variant therefore reduces reachability, not direction. It also removes the
+`5432`, `5433`, `31122` and `31123` host ports; connect to the databases from
+inside the network (for example through `pgadmin`, which is reachable only
+from the Compose network as well) or temporarily publish them.
+
+### Semester stack with preconfigured pgAdmin
+
+[`docker-compose.ZS202627.yml`](./docker-compose.ZS202627.yml) is the stack for
+the 2026/27 winter semester. It uses the `0.12.0` images produced by the bulk
+build, keeps the same port layout as the other variants, and adds a pgAdmin
+that already knows both databases.
+
+```bash
+docker compose -f docker-compose.ZS202627.yml up -d
+```
+
+Open <http://localhost:31122> and sign in as `anoyne@anywhere.com` / `example`.
+`Servers → UOIS` already contains `postgres_gql` and `postgres_credentials`;
+expanding either one connects without asking for a password.
+
+Two files make that work:
+
+| File | Purpose |
+| --- | --- |
+| [`pgadmin/servers.json`](./pgadmin/servers.json) | server definitions, loaded on every start because `PGADMIN_REPLACE_SERVERS_ON_STARTUP=True` |
+| [`pgadmin/pgpass`](./pgadmin/pgpass) | `host:port:database:user:password` lines, referenced by `passfile` in each server's `ConnectionParameters` |
+
+Both files must be UTF-8 **without a BOM**; pgAdmin rejects a BOM with
+`Unexpected UTF-8 BOM`. The `pgadmin` service overrides the image entrypoint to
+copy `pgpass` into the user's storage directory with mode `600` on every start,
+because the upstream entrypoint only does that during the first initialisation
+of the volume and a Windows bind mount would otherwise leave it at `777`,
+which libpq refuses to read.
 
 ## Security
 
-There should be a authority which create jwt (json web token see https://jwt.io/introduction) by standard rfc7519 (see https://datatracker.ietf.org/doc/html/rfc7519).
-Authority must expose http endpoint providing (via GET verb) public key (signing algorithm RS256, see https://crypto.stackexchange.com/questions/104184/is-this-how-rs256-works-in-jwt) and also http endpoint (via GET verb with token) user info based on included token.
-User is authenticated if its cookie authorization has valid jwt. This jwt is validated to authority.
+In the fake Entra setup, the browser selects a fake user at `/login` and
+receives an opaque session cookie. The fake proxy checks the session and
+replaces client-supplied `x-ms-client-principal*` headers with the selected
+identity before forwarding the request. Unauthenticated browser requests are
+redirected to login; unauthenticated non-GET/HEAD requests receive HTTP 401.
 
-Because whole deployment has several parts, each part receives a http request with token and this token is always validated.
+For `POST /api/gql`, the bridge maps the principal to a local user and creates
+an internal RS256 JWT. It sends that token to Apollo in the `authorization`
+cookie and exposes `/oauth/publickey` and `/oauth/userinfo` for the existing
+subgraph authentication contract. The configured user map contains one
+explicit mapping; unmapped identities receive a deterministic UUID, which
+does not guarantee a matching database user. `/logout` redirects to the fake
+provider's `/fake-logout`.
 
-
-    --> Frontend --> Authority (key)
-        Frontend <-- Authority (key)
-        Frontend ----------------------> Federation
-                                         Federation --> MemberA --> Authority (key)
-                                         Federation --> MemberB --> Authority (key)
-                                                        MemberA <-- Authority (key)
-                                                        MemberB <-- Authority (key)
-                                         Federation <-- MemberA
-                                         Federation <-- MemberB
-        Frontend <---------------------- Federation
-
-The public key is cached. 
-If the incomming jwt is not valid, public key is refreshed. 
-If jwt is not valid even with new public key, the http request is handled as unathenticated.
-For frontend server (html pages) the appropriate response is redirect (to login).
-For GQL server (apollo federation) response holds a code.
-
-Authority is integrated in frontend. The design allows to refactor it for Keycloack (see https://www.keycloak.org/) as an example.
+The catalog does not authenticate requests. The bridge trusts the identity
+headers supplied by the proxy and must not be exposed to untrusted clients;
+the Compose file publishes neither the bridge nor the catalog directly.
+However, Apollo, the subgraphs, and database-related ports are published and
+can be reached without going through fake Entra. The setup uses HTTP and demo
+credentials and is for development only, not production.
 
 ## Roles
 
@@ -116,10 +210,29 @@ mutation roleInsert{
 ## Frontend applications
 
 As there is strong API (GQL based), frontend can decoupled into simple SPA (Single page application see https://developer.mozilla.org/en-US/docs/Glossary/SPA) htmls.
-The frontend server manages catalog of such pages (see `/server/htmls` and `/server/config.json`). 
-According this catalog the landing page is generated.
-Entry points are guarded for unathenticated users.
-Such attemps are redirected to login page.
+The catalog uses [`spa_catalog/htmls`](./spa_catalog/htmls/) and
+[`spa_catalog/config.json`](./spa_catalog/config.json) to serve applications
+and generate the landing page. See the [catalog guide](./spa_catalog/README.md)
+for adding applications. In the fake Entra setup, access is guarded by the
+proxy in front of the catalog; the catalog itself performs no authentication.
+
+The standalone [SPA catalog](./spa_catalog/) serves the same configuration and
+HTML files without an identity provider or database. In
+[docker-compose.entra.yml](./docker-compose.entra.yml), fake Entra is the
+browser entry point on port 33001; the internal bridge handles `/api/gql` and
+forwards catalog requests to the catalog service. The bridge's `LOGOUT_URL`
+points to the fake provider's logout endpoint. Neither the bridge nor the
+catalog is published directly. Other Compose files use published legacy
+frontend images.
+
+Build the two local services with:
+
+```bash
+docker compose -f docker-compose.entra.yml build uois_bridge spa_catalog
+```
+
+The complete stack still uses demo data and may reinitialize databases;
+review its settings before starting it.
 
 It is expected that frontend applications are developed with ReactJS library (see https://react.dev/).
 To share forged application segments - components there should be catalog of components (see https://storybook.js.org/).
@@ -140,7 +253,7 @@ To provide entities itself, there is somep point at which the row in database ta
 To fulfill this, row must be identified. For such identification uuid is used - primary key is uuid (see https://en.wikipedia.org/wiki/Universally_unique_identifier).
 Such approach allows to generate primary keys in distributed way which helps in several ways (even in testing phase).
 For reading from database the SQLAlchemy library is used. Also to improve concurency, there are asynchronous dataloaders (see https://github.com/syrusakbary/aiodataloader).
-This concept solves the N+1 problem (see https://planetscale.com/blog/what-is-n-1-query-problem-and-how-to-solve-it).
+Batching can reduce N+1 queries (see https://planetscale.com/blog/what-is-n-1-query-problem-and-how-to-solve-it).
 It also allows to use Redis (see https://redis.io/) to improve data throughtput.
 
 To decide which entities and its attributes are allowed to operate on, the strawberry introduced permission classes (see https://strawberry.rocks/docs/guides/permissions).
@@ -150,121 +263,228 @@ It is commond that entities have their rbacobject (uuid key) from which is possi
 rbacobject can be an user id or group id.
 In both casese there are users in roles for the group (rbacobject) and its mastergoups or in groups and its mastergroups where an user (rbacobject) is member.
 For a point (entity or/and its attributes) there can be enlisted needed roles (reading and writing rights for queries and mutations).
-Only if logged user (identified by the token), has appropriate roles towards rbacobject, then operation is allowed.
+Where role-based permissions are configured, they can restrict an operation
+based on the logged-in user's roles towards the rbacobject.
 
 ## Deployment
 
+The repository contains several independent Compose configurations:
+
+- [`docker-compose.yml`](./docker-compose.yml): the original frontend and a
+  larger collection of GraphQL services.
+- [`docker-compose.hk2026.yml`](./docker-compose.hk2026.yml): the original
+  frontend with UG, office, granting, and projects subgraphs.
+- [`docker-compose.entra.yml`](./docker-compose.entra.yml): the fake Entra,
+  bridge, and standalone catalog setup shown above. Uses the default network
+  and publishes the same ports as `docker-compose.hk2026.yml`, so the two
+  stacks can replace each other.
+- [`docker-compose.entra.hardening.yml`](./docker-compose.entra.hardening.yml):
+  the same stack with one internal network per service pair. Publishes only
+  the browser entry points (33001, 33002).
+- [`docker-compose.entra.online.yml`](./docker-compose.entra.online.yml): the
+  same stack built entirely from registry images (`hrbolek/uois_bridge:latest`,
+  `hrbolek/spa-catalog:latest`). Publishes the bridge on 33008 so a gql
+  subgraph under development can validate the login cookie.
+
+Review the selected file, its demo settings, exposed ports, and database
+configuration before starting it. In particular, demo initialization may
+recreate data. The fake Entra stack builds `uois_bridge` and `spa_catalog`
+locally and uses published images for the other services:
+
 ```bash
-docker compose pull
+docker compose -f docker-compose.entra.yml config
+docker compose -f docker-compose.entra.yml up --build
 ```
 
-As minimal configuration there are
-  - frontend (authority, html page provider, proxy to api)
-  - apollo (covers all federation members thus it is also indirectly proxies them)
-  - gql_ug provides roles so must be in every deployment
-  - gql_forms (standard federation member)
+For the isolated-network variant, substitute the file name:
 
-Database can be deployed outside of this stack (see `host.docker.internal:5432`)
+```bash
+docker compose -f docker-compose.entra.hardening.yml up --build
+```
 
-Latest (and nearly minimal) configuration is defined by `docker-compose.yaml`
+The registry-only variant needs no build step:
 
+```bash
+docker compose -f docker-compose.entra.online.yml up -d
+```
+
+### Developing a subgraph against the stack
+
+The login cookie `authorization` set by the bridge **is** the internal RS256
+JWT. A subgraph under development can therefore validate it against the
+running stack without any extra identity provider.
+
+`docker-compose.entra.online.yml` publishes the bridge on port 33008 for this
+purpose. Start the development container with:
 
 ```yaml
-version: "3.8"
-
-services:
-  apollo:
-    image: hrbolek/apollo_federation
-    # image: apollofederation:latest
-    environment:
-      # promenne, ktere lze cist v kontejneru
-      - PORT=3000
-      - |
-        SERVICES=
-        [
-          {"name": "ug", "url": "http://gql_ug:8000/gql"},
-          {"name": "forms", "url": "http://gql_forms:8000/gql"}
-        ]
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku (vsimnete si portu a srovnejte s portem v environment)
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    # ports: #v deploymentu by nebylo zadne mapovani portu
-      # vnejsi port : port, kde sluzbu poskytuje kontejner
-      # - 33000:3000
-    depends_on:
-      - gql_ug
-      - gql_forms
-
-  gql_ug:
-    image: hrbolek/gql_ug
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=example
-      - POSTGRES_HOST=host.docker.internal:5432
-      - POSTGRES_DB=data
-      - JWTPUBLICKEYURL=http://frontend:8000/oauth/publickey
-      - JWTRESOLVEUSERPATHURL=http://frontend:8000/oauth/userinfo
-      - DEMO=True
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku
-      test: "curl -f -H 'Content-Type: application/json' -X POST -d '{\"query\":\"query{__schema{types{name}}}\"}' http://localhost:8000/gql || exit 1"
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    ports:
-      - 33012:8000
-    depends_on:
-      - frontend
-
-  gql_forms:
-    image: hrbolek/gql_forms
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=example
-      - POSTGRES_HOST=host.docker.internal:5432
-      - POSTGRES_DB=data
-      - GQLUG_ENDPOINT_URL=http://gql_ug:8000/gql
-      - JWTPUBLICKEYURL=http://frontend:8000/oauth/publickey
-      - JWTRESOLVEUSERPATHURL=http://frontend:8000/oauth/userinfo
-      - DEMO=True
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku
-      test: "curl -f -H 'Content-Type: application/json' -X POST -d '{\"query\":\"query{__schema{types{name}}}\"}' http://localhost:8000/gql || exit 1"
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    ports:
-      - 33013:8000
-    depends_on:
-      - gql_ug
-
-  frontend:
-    image: frontend
-    build:
-      context: .
-    environment:
-      - DEMO=False
-      - GQL_PROXY=http://apollo:3000/api/gql/
-    ports:
-      - 33001:8000
-    volumes:
-    # for development
-    #  - ./server/htmls:/app/server/htmls
+environment:
+  - JWTPUBLICKEYURL=http://host.docker.internal:33008/oauth/publickey
+  - JWTRESOLVEUSERPATHURL=http://host.docker.internal:33008/oauth/userinfo
 ```
 
+When the subgraph runs directly on the host, use `http://localhost:33008/...`
+instead. Send each request with `Cookie: authorization=<jwt>`; the subgraph
+verifies the signature locally and fetches `/oauth/userinfo` with
+`Authorization: Bearer <access_token>` on first use, exactly like the
+subgraphs inside the stack.
+
+Verified behaviour: a cookie obtained from `http://localhost:33001/login`
+returns the correct user and roles in a newly started container, and a request
+without the cookie fails with `UGWhoAmIExtension: Unauthenticated`.
+
+Use `curl.exe` for host-side tests. PowerShell `Invoke-RestMethod` can split
+the ~770-character cookie header and produce a spurious authentication error.
+
+Both variants use the same Compose project name, so stop one before starting
+the other. They also share the same host ports, which prevents running them
+side by side.
+
+The bridge service was renamed from `frontend` to `uois_bridge`. When updating
+an existing Compose project, the old `frontend` container may remain as an
+orphan; review it before removing it.
+
+The browser entry point is `http://localhost:33001/`. The stack does not
+configure durable named volumes for its PostgreSQL databases; plan persistence
+explicitly before using data that must survive container replacement.
+
+### Publishing repository images
+
+The [image publishing workflow](./.github/workflows/entraversion.yml) builds
+the UOIS bridge and SPA catalog from this repository and
+pushes each image to Docker Hub and GHCR. It runs on pushes to `latest`, version
+tags matching `v*.*.*`, published GitHub releases, or manual dispatch. A tag
+push followed by a release can run the workflow twice; runs for the same ref
+are serialized.
+
+Configure the repository secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD` for
+Docker Hub. GHCR uses `GITHUB_TOKEN` with package write permission; existing
+packages must grant this repository access. Published packages must be public
+or deployment must authenticate to the relevant registry.
+
+The image names are `<Docker Hub username>/uois_bridge` and `spa-catalog`,
+and `ghcr.io/<repository owner>/uois_bridge` and `spa-catalog`. The legacy
+`frontend` image is no longer built here; existing published images are
+unaffected. The bridge image was renamed from `frontend-entra`;
+existing deployments using that name must be updated after the new image is
+published. For example, tag `v1.2.3` publishes `v1.2.3` using Python
+3.13 on bookworm and `v1.2.3-py3.12-bookworm`, `v1.2.3-py3.13-bookworm`,
+`v1.2.3-py3.14-bookworm` and `v1.2.3-py3.14-trixie` for the individual
+variants. Each variant is also tagged with the full source commit SHA.
+The `latest` branch updates `latest` and its Python-specific variants.
+Manual runs use the selected ref name, replacing `/` with `-`.
+
+Each image is built once, checked for its Python version and application import,
+then pushed to both registries. Jobs publish independently, so a failed run can
+leave only some images or registries updated. Tags can be moved and dependencies
+are not locked; use the resulting image digests for reproducible deployments.
+The workflow does not provide an end-to-end deployment test.
+
+### Bulk subgraph build
+
+The [bulk build workflow](./.github/workflows/docker-publish-all.yml) clones the
+`gql_*` repositories and builds all of them in one run. It publishes to Docker
+Hub only.
+
+GHCR is intentionally omitted. A GHCR package belongs to the repository that
+published it first, and `GITHUB_TOKEN` from `_uois` cannot write to packages
+owned by other repositories — the push fails with
+`denied: permission_denied: write_package`. Each `gql_*` repository has its own
+`docker-publish.yml` that publishes to its own GHCR package, so the bulk build
+does not need to duplicate that.
+
+Run it from **Actions → Build and Publish UOIS GQL Docker Images** with the
+version tag (for example `0.12.0`), the seed file, and the target platforms.
+The matrix covers 9 repositories × 4 Python variants.
+
+### Image builds
+
+All published images are multi-architecture (`linux/amd64` and `linux/arm64`)
+and built for Python 3.12, 3.13 and 3.14. The default tag uses Python 3.13 on
+bookworm; the other variants carry a `-py<version>-<suite>` suffix.
+
+The Dockerfiles use a multi-stage build so the runtime image contains no
+compiler toolchain:
+
+| Image | Before | After | Main change |
+| --- | --- | --- | --- |
+| `gql_ug` | 1.09 GB | 541 MB | data files excluded, venv, no curl |
+| `gql_granting` | 1.16 GB | 535 MB | same |
+| `gql_office` | 971 MB | 543 MB | same |
+| `gql_projects` | 883 MB | 536 MB | same |
+| `apollo_federation` | 377 MB | 335 MB | `--omit=dev`, no pm2, no `chown -R` |
+| `uois_bridge` | 287 MB | 286 MB | multi-stage, no toolchain |
+| `spa-catalog` | 242 MB | 247 MB | healthcheck added |
+
+The subgraph images no longer contain `systemdata*.json` (150–200 MB). Only
+`systemdata.min.json` (30 kB, type lists) is copied as `/app/systemdata.json`,
+so a container starts even without a mounted volume. The full demo data is
+mounted by Compose as before.
+
+`strawberry-graphql` and `graphql-core` are pinned in the subgraph
+`requirements.txt`. Without the pin, a fresh build resolves a newer Strawberry
+whose `SchemaExtension` API is incompatible with `uoishelpers`, and the
+subgraph fails at startup with
+`UGWhoAmIExtension.__init__() missing 1 required positional argument`.
+
+Healthchecks use Python instead of `curl`, which removes a 24 MB layer from
+each subgraph image.
+
+### Locust smoke and load testing
+
+The fake user `john.newbie@world.com` maps to local user
+`51d101a0-81f1-44ca-8366-6cf51432e8d6`. In the HK2026 seed this user has
+the `administrator` role for the university. Select **John Newbie** at
+`http://localhost:33001/login`; fake login does not require a password.
+The fake user's Entra role claims are separate from the local database roles.
+
+The standalone [Locust Compose file](./locust/docker-compose.locust.yml)
+starts its own fake Entra, bridge, SPA catalog, Apollo, GraphQL subgraphs,
+PostgreSQL databases, pgAdmin, Valkey and Locust. It runs
+[locustfile.py](./locust/locustfile.py) against its own fake Entra entry point.
+It checks anonymous redirection, fake login, the catalog and SPA stylesheet,
+the logged-in user and university administrator role, and read-only GraphQL
+queries against UG, office, granting and projects. It does not create or
+modify application data. GraphQL errors and missing demo data count as failures.
+
+The Compose project `uois-locust` has its own network and PostgreSQL volumes;
+it does not use or modify databases in the main stack. Demo initialization may
+recreate data in its own databases, so do not use them for valuable data.
+It can run alongside the main stack. Build and start it, then run one virtual
+user for a headless smoke test:
+
+```powershell
+docker compose -f .\locust\docker-compose.locust.yml up -d --build
+docker compose -f .\locust\docker-compose.locust.yml run --rm locust --headless -u 1 -r 1 -t 60s --stop-timeout 35
+```
+
+The command exits nonzero on request failures or if the run finishes before
+all checks have executed. Inspect the automatically allocated localhost ports:
+
+```powershell
+docker compose -f .\locust\docker-compose.locust.yml port locust 8089
+docker compose -f .\locust\docker-compose.locust.yml port entra 8000
+docker compose -f .\locust\docker-compose.locust.yml port pgadmin 80
+```
+
+Open the reported Locust or fake Entra `127.0.0.1` address in a browser.
+Docker assigns free host ports; PostgreSQL, Apollo, subgraphs and Valkey are
+accessible only inside the Compose network. In Locust, the target URL is the
+internal `http://entra:8000`. pgAdmin can connect to `postgres_gql` or
+`postgres_credentials` on port 5432, using database `data`, user `postgres`,
+and password `example`.
+
+Stop only this stack with `docker compose -f .\locust\docker-compose.locust.yml down`.
+Its PostgreSQL volumes remain for the next run. To remove those disposable
+volumes too, use `docker compose -f .\locust\docker-compose.locust.yml down -v`.
+Do not override the project name with the main stack's project name.
+
+Use only a disposable demo database, and choose user counts carefully.
 
 ## Monitoring
 
-Each container emits logs during its life. The logs will be configurable throught `logging.conf` file (see https://docs.python.org/3.10/howto/logging.html).
-It is expected that configuration is set to pass log entries into syslog-ng (see https://www.syslog-ng.com/community/b/blog/posts/central-log-server-docker).
+Containers emit logs to their configured output. The syslog configuration
+below is an example, not a configuration enabled by the Compose files.
 
 syslog-ng usually listen at UDP port 514.
 Python applications 
@@ -282,7 +502,7 @@ handler = logging.handlers.SysLogHandler(address=('host.docker.internal', 514), 
 my_logger.addHandler(handler)
 ```
 
-Also frontend has measurement of SLA () for prometheus (see https://prometheus.io/). Prometheus is often configured with grafana (see https://grafana.com/).
+Prometheus can be used with Grafana (see https://grafana.com/).
 
 The proper stack could be (begin of file is missing)
 
@@ -407,9 +627,15 @@ scrape_configs:
 |        |       | gql_presences            | 2023/9 - 2024/1 |
 |        |       | sql performace measuring | 2023/9 - 2024/1 |
 
+### Student repositories
+
+Public availability was checked on 2026-11-30 without GitHub authentication.
+The result is a snapshot and does not assess repository contents.
+
 
 ## Current Notes
-To run this docker stack in some alpha mode you can run the docker-compose.yml. Be careful as it uses host volumes.
+The Compose configurations bind-mount system data files from the host.
+Review demo initialization settings before running them.
 
 There is problem with sessions and persistence of SQLAlchemy memory objects which has been solved with introduction of derived class.
 This class open a session, store it and allow to access it trought context
@@ -421,10 +647,9 @@ The federation uses resolve_reference class method to instantiate a class.
 This must be solved in federation member which is responsible for the type (class) but also in federation member which extends this type
 Both methods are implemented by different way.
 
-All federation members has asynchronous inicialization which is done during first question to a federation member.
-This first question is send by apollo container which asks all federation members to provide a particular schema.
-Apollo then create a "super" schema and starts to serve queries.
-Apollo must be started after all federation members are alive and ready to serve.
+Apollo queries its configured subgraphs for their schemas to compose a
+supergraph. Subgraphs need to be ready to serve those requests; plain
+`depends_on` does not wait for service health.
 
 During initialization is possible to store type lists (as is used) which acts as a system data.
 
@@ -452,8 +677,8 @@ Resolvers should be taken from step 2.
 
 4. DBFeeder.py contains a scripts for DB initializations
 
-5. Do not forget to extend docker-compose.yml. Simply copy existing gql service and change context (and ports).
-Also server.js in apollo container must be extended.
+5. Add the service and its URL to the selected Compose file's Apollo `SERVICES`
+configuration.
 
 ## Lessons learned
 ## Naming convention
@@ -494,142 +719,41 @@ Timestamp as an attribute can play this role. For this project has been chosen
 
 Use of UUID as primary key can help in many cases, especially when importing data. Unfortunately this is not supported by many DB systems.
 
-At some stage you can find usefull to drop all tables. It is possible to use next commands.
+The following commands delete the entire `public` schema and its contents.
+Use them only against a disposable database:
 
+```sql
 DROP SCHEMA public CASCADE;
 CREATE SCHEMA public;
 GRANT ALL ON SCHEMA public TO postgres;
 GRANT ALL ON SCHEMA public TO public;
+```
 
 
 ### Strawberry / GraphQL
-Strawberry has not support for multiple references resolution. This could slow down the response construction significantly.
-Dataloaders do not solve this problem. They can help only in some cases. Federation schema must be updated especially method resolve reference.
+Federation reference resolution and dataloaders can affect response time.
+Measure query behavior and consider batching where appropriate.
 
 Top on this, creation of Dataloaders working with Redis would make a miracle regarding the server response time.
 
 It is usefull to create a file per entity. This file should contain also mutations and other specific resolvers.
 
-## Monitoring
-There are some libraries, included in Strawberry. Also Prometheus would be taken into account.
-
-
 ## Proper initialization
-As the models are not share among gql_s', the order or initializations does not matter.
+The order and readiness of database and subgraph initialization matter for
+startup; check the selected Compose configuration.
 
 ## UI Catalog
 Storybook in frontend is used
 
 ## Monorepo
-Frontend is structured as nodejs monorepo. There are several libraries and two applications.
+Frontend code is organized under [`apps`](./apps/) and [`packages`](./packages/).
+The apps include development applications and Storybook; shared code is under
+`packages`.
 
-- frontend UI itself
-- Storybook as component catalog
+## Run the catalog locally
 
-both of them are located in apps directory
-All libraries are in directory packages.
-
-## Multistage dockefile
-Frontend has multistage dockerfile with stages related to python server (serving frontend files) 
-and stages for build particular js applications.
-
-
-## Run project (just python server)
-```bash
-uvicorn main:app --port 8000 --env-file environment.txt
-```
-
-## Run compose
-
-```yaml
-version: "3.9"
-
-services:
-  apollo:
-    image: hrbolek/apollo_federation
-    # image: apollofederation:latest
-    environment:
-      # promenne, ktere lze cist v kontejneru
-      - PORT=3000
-      - |
-        SERVICES=
-        [
-          {"name": "ug", "url": "http://gql_ug:8000/gql"},
-          {"name": "forms", "url": "http://gql_forms:8000/gql"}
-        ]
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku (vsimnete si portu a srovnejte s portem v environment)
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    # ports: #v deploymentu by nebylo zadne mapovani portu
-      # vnejsi port : port, kde sluzbu poskytuje kontejner
-      # - 33000:3000
-    depends_on:
-      - gql_ug
-      - gql_forms
-
-  gql_ug:
-    image: hrbolek/gql_ug
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=example
-      - POSTGRES_HOST=host.docker.internal:5432
-      - POSTGRES_DB=data
-      - JWTPUBLICKEYURL=http://frontend:8000/oauth/publickey
-      - JWTRESOLVEUSERPATHURL=http://frontend:8000/oauth/userinfo
-      - DEMO=True
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku
-      test: "curl -f -H 'Content-Type: application/json' -X POST -d '{\"query\":\"query{__schema{types{name}}}\"}' http://localhost:8000/gql || exit 1"
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    ports:
-      - 33012:8000
-
-  gql_forms:
-    image: hrbolek/gql_forms
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=example
-      - POSTGRES_HOST=host.docker.internal:5432
-      - POSTGRES_DB=data
-      - GQLUG_ENDPOINT_URL=http://gql_ug:8000/gql
-      - JWTPUBLICKEYURL=http://frontend:8000/oauth/publickey
-      - JWTRESOLVEUSERPATHURL=http://frontend:8000/oauth/userinfo
-      - DEMO=True
-    healthcheck:
-      # definice, umoznujici provest test, zda je kontejner v poradku
-      test: "curl -f -H 'Content-Type: application/json' -X POST -d '{\"query\":\"query{__schema{types{name}}}\"}' http://localhost:8000/gql || exit 1"
-      interval: 60s
-      retries: 3
-      start_period: 60s
-      timeout: 10s
-    restart: on-failure:3 # nedojde k restartu pokud je kontejner "unhealthy", maximalne 3 pokusy
-    ports:
-      - 33013:8000
-    depends_on:
-      - gql_ug
-
-  frontend:
-    image: frontend
-    build:
-      context: .
-    environment:
-      - DEMO=False
-      - GQL_PROXY=http://apollo:3000/api/gql/
-    ports:
-      - 33001:8000
-    volumes:
-    # for development
-      - ./server/htmls:/app/server/htmls
-```
+Install the catalog's [requirements](./spa_catalog/requirements.txt), then run:
 
 ```bash
-uvicorn server.main:app --env-file environment.txt --port 8008 --reload
+uvicorn spa_catalog.main:app --port 8000
 ```
